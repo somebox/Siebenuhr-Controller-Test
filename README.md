@@ -14,6 +14,7 @@ This program is designed to test the hardware components and basic functionality
   * PWM LED 2 (GPIO 22)
   * PWM LED 3 (GPIO 19) - *Near Boot Button*
   * PWM LED 4 (GPIO 23) - *Near User Button*
+  * PWM Heartbeat LED (GPIO 5) - orange color
 * **Sensors (I2C Bus - SDA: GPIO 14, SCL: GPIO 13):**
   * BH1750 Ambient Light Sensor (Address 0x23)
   * INA219 Current/Voltage Sensor (Address 0x40)
