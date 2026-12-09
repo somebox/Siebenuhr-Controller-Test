@@ -8,6 +8,7 @@
 #include <Preferences.h>
 
 #include "fastled.h"
+#include "v3_board.h" // Controller v3 (ESP32-S3): only active with -DBOARD_V3
 
 // --- Logo Bitmap ---
 // 'favicon-32x32, 32x32px
@@ -24,9 +25,24 @@ const unsigned char logo_bitmap_32x32[] PROGMEM = {
 // --- End Logo Bitmap ---
 
 // --- Program Info ---
-#define PROGRAM_VERSION "1.1.0"
+#define PROGRAM_VERSION "1.3.1"
 // --- End Program Info ---
 
+#ifdef BOARD_V3
+// Controller v3 (ESP32-S3-MINI-1-N8). The v2 names are kept: LED1_PIN is the strip,
+// LED2/3/4_PIN are the board's LED1/LED2/LED3 (by the sensor, by BOOT, by USER).
+#define SDA_PIN 41
+#define SCL_PIN 40
+#define USER_BUTTON_PIN 5
+#define LED1_PIN V3_LED_DATA_PIN  // 39
+#define LED2_PIN 42               // board LED1, by the light sensor
+#define LED3_PIN 12               // board LED2, by the BOOT button
+#define LED4_PIN 11               // board LED3, by the USER button
+#define ROT_ENC_A_PIN 47
+#define ROT_ENC_B_PIN 21
+#define ROT_ENC_BUTTON_PIN 48
+#define BOOT_BUTTON_PIN 0
+#else
 #define SDA_PIN 14
 #define SCL_PIN 13
 #define USER_BUTTON_PIN 33
@@ -40,6 +56,7 @@ const unsigned char logo_bitmap_32x32[] PROGMEM = {
 #define ROT_ENC_B_PIN 27
 #define ROT_ENC_BUTTON_PIN 18
 #define BOOT_BUTTON_PIN 0
+#endif
 
 #ifndef MAX_LEDS // Max buffer size, defined by build flag or default (linter)
   #define MAX_LEDS 1000 // Increased buffer size
@@ -55,6 +72,51 @@ int numLedsProposed = MAX_LEDS;   // Temp variable for selection screen
 // SSD1306 128x32, HW I2C, No Reset pin
 U8G2_SSD1306_128X32_UNIVISION_F_HW_I2C u8g2(U8G2_R0, /* reset=*/ U8X8_PIN_NONE);
 bool displayAvailable = false; // Flag to track if display is detected
+
+// Screen mirror: each new frame goes out on serial as one line, "@SCR 128x32 <hex>", so the
+// bring-up guide can draw the screen when no display is fitted. The hex is u8g2's own buffer:
+// 4 pages of 128 bytes, each byte a column of 8 pixels with the top pixel in bit 0.
+// On by default when no display is found; 's' turns it on or off. At most one frame per 80 ms;
+// a frame held back by that goes out from loop().
+bool screenMirror = false;
+static uint8_t screenSent[128 * 32 / 8];
+static uint32_t screenSentAt;
+static bool screenSentValid;
+void screenMirrorPoll(bool force = false) {
+    if (!screenMirror) return;
+    const uint8_t *buf = u8g2.getBufferPtr();
+    const size_t n = sizeof(screenSent);
+    if (!force && screenSentValid && memcmp(buf, screenSent, n) == 0) return;
+    if (!force && millis() - screenSentAt < 80) return;
+    static char line[16 + 2 * sizeof(screenSent) + 2];
+    static const char hexDigits[] = "0123456789abcdef";
+    int k = snprintf(line, sizeof(line), "@SCR 128x32 ");
+    for (size_t i = 0; i < n; i++) {
+        line[k++] = hexDigits[buf[i] >> 4];
+        line[k++] = hexDigits[buf[i] & 15];
+    }
+    line[k++] = '\n';
+    Serial.write((const uint8_t *)line, k);
+    memcpy(screenSent, buf, n);
+    screenSentAt = millis();
+    screenSentValid = true;
+}
+// Use instead of u8g2.sendBuffer(): the display if there is one, then the mirror
+void screenFlush() {
+    if (displayAvailable) u8g2.sendBuffer();
+    screenMirrorPoll();
+}
+// Keep a message on screen; on v3 the LED rail stays watched meanwhile
+void holdScreen(uint32_t ms) {
+    uint32_t t0 = millis();
+    while (millis() - t0 < ms) {
+#ifdef BOARD_V3
+        v3RailWatch();
+#endif
+        screenMirrorPoll();
+        delay(10);
+    }
+}
 
 // --- State Management Structs ---
 struct InputState {
@@ -164,20 +226,38 @@ enum AppMode {
   FASTLED_PATTERN, // Added mode for selecting FastLED pattern
   LED_COUNT_SELECT, // Added mode for selecting LED count
   ESP_INFO // Moved to last
+#ifdef BOARD_V3
+  , POWER_INPUTS,   // v3: VIN, input currents, NTC, PD_PG, faults
+  CONVERTER_REGS,   // v3: TPS55288 registers, read only
+  USB_PD_STATUS     // v3: CH224A on the PD bus, read only
+#endif
 };
 
 const char* modeNames[] = {
   "FastLED Test", // Updated order
+#ifdef BOARD_V3
+  "LED1 Bright",  // board LED1, by the light sensor
+  "LED2 Bright",  // board LED2, by BOOT
+  "LED3 Bright",  // board LED3, by USER
+  "BH1750 Sensor",
+  "INA226 LED out",
+#else
   "LED2 Brightness",
   "LED3 Brightness",
   "LED4 Brightness",
-  "BH1750 Sensor", 
-  "INA219 Sensor", 
+  "BH1750 Sensor",
+  "INA219 Sensor",
+#endif
   "I2C Scanner",
   "LED Chipset", // Name for the new mode
   "LED Pattern", // Name for the new mode
   "LED Count",   // Name for the LED count mode
   "ESP Info" // Updated order
+#ifdef BOARD_V3
+  , "Power Inputs",
+  "Converter Regs",
+  "USB PD"
+#endif
 };
 const int numModes = sizeof(modeNames) / sizeof(modeNames[0]);
 
@@ -221,7 +301,27 @@ void printEspInfo() {
     Serial.printf("Chip Revision: %d\n", ESP.getChipRevision());
     Serial.printf("CPU Frequency: %d MHz\n", ESP.getCpuFreqMHz());
     Serial.printf("Flash Size: %d MB\n", ESP.getFlashChipSize() / (1024 * 1024));
+#ifdef BOARD_V3
+    Serial.printf("Model: %s, %d cores | PSRAM: %u bytes | Reset reason: %s\n",
+                  ESP.getChipModel(), ESP.getChipCores(), (unsigned)ESP.getPsramSize(), v3ResetReason());
+#endif
     Serial.println("---------------------");
+}
+
+// Print the menu with its numbers (type the number, then Enter)
+void printMenu() {
+    Serial.println("--- Menu: type a number, then Enter ---");
+    for (int i = 0; i < (int)(sizeof(modeNames) / sizeof(modeNames[0])); i++) {
+        Serial.printf("%2d  %s\n", i, modeNames[i]);
+    }
+#ifdef BOARD_V3
+    Serial.println("Anywhere: r = v3 bring-up report, w = status LED walk, m = this menu");
+    Serial.println("          L = LED rail on (guarded, 1 A on 5 V / 2 A from 9 V), o = LED rail off");
+    Serial.println("          s = screen mirror on/off (@SCR lines; the bring-up guide draws them)");
+    Serial.println("LED Count (9): type the count, then Enter, to set it");
+#else
+    Serial.println("Anywhere: m = this menu");
+#endif
 }
 
 void readAndPrintLightSensor() {
@@ -234,6 +334,20 @@ void readAndPrintLightSensor() {
 }
 
 void readAndPrintIna219() {
+#ifdef BOARD_V3
+    // v3: INA226 at 0x41 on the LED output (5 mOhm Kelvin shunt)
+    if (millis() - lastSensorReadTime >= sensorReadInterval) {
+        float shuntUv;
+        if (v3Ina226Read(lastBusVoltage, shuntUv, lastCurrentMa)) {
+            Serial.printf("INA226 LED out: bus %.3f V | shunt %.1f uV | current %.1f mA\n",
+                          lastBusVoltage, shuntUv, lastCurrentMa);
+        } else {
+            Serial.println("INA226 at 0x41: no answer");
+        }
+        lastSensorReadTime = millis();
+    }
+    return;
+#endif
     if (millis() - lastSensorReadTime >= sensorReadInterval) {
         lastBusVoltage = ina219.getBusVoltage_V(); // Store for display
         float shuntvoltage = ina219.getShuntVoltage_mV();  // in mV
@@ -282,6 +396,11 @@ void readAndPrintIna219() {
 }
 
 int scanI2CBus() {
+#ifdef BOARD_V3
+  int n = v3ScanMain();
+  v3PrintPd();
+  return n;
+#endif
   byte error, address;
   int nDevices;
 
@@ -317,6 +436,34 @@ int scanI2CBus() {
   return nDevices;
 }
 
+#ifdef BOARD_V3
+// Everything phase 0 of the bench list asks for, printed once ('r' on the serial port)
+void printV3Report() {
+    Serial.println("\n===== v3 bring-up report =====");
+    printEspInfo();
+    v3PrintBootSafety();
+    v3PrintPower();
+    v3ScanMain();
+    v3PrintConverter();
+    float busV, shuntUv, currentMa;
+    if (v3Ina226Read(busV, shuntUv, currentMa)) {
+        Serial.printf("INA226 LED out: bus %.3f V | shunt %.1f uV | current %.1f mA\n", busV, shuntUv, currentMa);
+    } else {
+        Serial.println("INA226 at 0x41: no answer");
+    }
+    Serial.printf("LED rail: %s | LED count %d | strip data %s, brightness %d\n",
+                  v3RailOn ? "ON (guarded mode)" : "off", numLedsConfigured,
+                  fastLedState.isOn ? "on" : "off", fastLedState.brightness);
+    Serial.printf("BH1750: %.1f lx\n", lightMeter.readLightLevel());
+    Serial.printf("Inputs now: USER %s | BOOT %s | knob press %s | knob A=%d B=%d | encoder count %lld\n",
+                  digitalRead(USER_BUTTON_PIN) ? "up" : "DOWN", digitalRead(BOOT_BUTTON_PIN) ? "up" : "DOWN",
+                  digitalRead(ROT_ENC_BUTTON_PIN) ? "up" : "DOWN", digitalRead(ROT_ENC_A_PIN),
+                  digitalRead(ROT_ENC_B_PIN), (long long)encoder.getCount());
+    v3PrintPd();
+    Serial.println("===== end of report =====\n");
+}
+#endif
+
 // Function to play startup static animation
 void playStaticAnimation() {
     if (!displayAvailable) return;
@@ -336,8 +483,6 @@ void playStaticAnimation() {
 
 // Function to display the splash screen
 void displaySplashScreen() {
-    if (!displayAvailable) return;
-
     u8g2.clearBuffer();
     // Draw logo
     u8g2.drawXBM(0, 0, 32, 32, logo_bitmap_32x32);
@@ -351,7 +496,7 @@ void displaySplashScreen() {
     u8g2.drawStr(textX, textY1, "Solid");
     u8g2.drawStr(textX, textY2, "Difference");
     
-    u8g2.sendBuffer(); // Send splash screen to display
+    screenFlush(); // Send splash screen to display (and the mirror)
 }
 
 // --- End Helper Functions ---
@@ -363,6 +508,13 @@ void runChasePattern();
 // --- End Forward Declarations ---
 
 void setup() {
+#ifdef BOARD_V3
+  // LED rail off before anything else (firmware-notes rule 11): GPIO39 low, TPS55288 OE = 0
+  v3BootSafety(SDA_PIN, SCL_PIN);
+  v3InitPins();
+  esp_register_shutdown_handler(v3RailShutdownHandler); // OE off before any esp_restart()
+  fastLedState.isOn = false; // the LED rail is off until 'L', so don't stream data by default
+#endif
   Serial.begin(115200);
   delay(1000); // Wait for serial monitor
   Serial.println("\n\n--- Solid Difference Clock Controller Test Program ---");
@@ -394,10 +546,18 @@ void setup() {
   Serial.print("Saved LED Count loaded: "); Serial.println(numLedsConfigured);
 
   // --- Initialize I2C First ---
+#ifdef BOARD_V3
+  v3PrintBootSafety(); // Wire already started by v3BootSafety()
+  // u8g2.begin() can't see a missing display; probe for one (a Qwiic display on v3)
+  displayAvailable = v3Probe(Wire, V3_ADDR_DISPLAY) && u8g2.begin();
+#else
   Wire.begin(SDA_PIN, SCL_PIN);
+#endif
 
   // --- Initialize Display Early for Splash ---
-  displayAvailable = u8g2.begin(); 
+#ifndef BOARD_V3
+  displayAvailable = u8g2.begin();
+#endif
   if (displayAvailable) {
       Serial.println("SSD1306 Display Initialized (Found at 0x3C)");
   } else {
@@ -419,11 +579,14 @@ void setup() {
   Serial.println("ESP32Encoder Initialized.");
 
   // --- Display Initial Animation & Splash Screen ---
+  screenMirror = !displayAvailable;
   if (displayAvailable) {
       playStaticAnimation(); // Play static first
-      displaySplashScreen(); // Then show the logo/text splash screen
       Serial.println("Showing startup splash screen...");
+  } else {
+      Serial.println("No display: each screen frame goes out as an @SCR line ('s' turns that off).");
   }
+  displaySplashScreen(); // The logo/text splash screen
   currentState = STARTUP_SPLASH; // Set initial state
 
   // --- Initialize Sensors ---
@@ -432,11 +595,17 @@ void setup() {
   } else {
     Serial.println(F("Error initialising BH1750"));
   }
+#ifdef BOARD_V3
+  if (!v3Ina226Init()) {
+    Serial.println(F("Error initialising INA226 at 0x41"));
+  }
+#else
   if (ina219.begin()) {
     Serial.println(F("INA219 Initialized"));
   } else {
     Serial.println(F("Error initialising INA219"));
   }
+#endif
   // --- End Sensor Init ---
 
   // --- Initialize FastLED ---
@@ -482,6 +651,15 @@ void setup() {
   // lastInteractionTime = millis(); // Start interaction timer
 
   Serial.println("Setup complete. Entering main loop.");
+#ifdef BOARD_V3
+  printV3Report();
+  // Every boot lights each status LED in turn, so RESET doubles as the LED check
+  v3LedWalk(LED2_PIN, LED3_PIN, LED4_PIN);
+  ledcAttachPin(LED2_PIN, ledcChannel2);
+  ledcAttachPin(LED3_PIN, ledcChannel3);
+  ledcAttachPin(LED4_PIN, ledcChannel4);
+#endif
+  printMenu();
 
   // Initial display update for the menu - REMOVED, handled by state machine
   /*
@@ -495,7 +673,7 @@ void setup() {
 
 // --- Display Update Function ---
 void updateDisplay() {
-    if (!displayAvailable || currentState == SPLASH || currentState == STARTUP_SPLASH) return; // Skip if splash
+    if (currentState == SPLASH || currentState == STARTUP_SPLASH) return; // Skip if splash
 
     u8g2.clearBuffer(); // Clear previous frame
 
@@ -664,7 +842,7 @@ void updateDisplay() {
         }
     }
 
-    u8g2.sendBuffer(); // Send buffer to display
+    screenFlush(); // Send buffer to display (and the mirror)
 }
 // --- End Display Update Function ---
 
@@ -682,6 +860,9 @@ void loop() {
     // if (abs(currentCount) > 10000) { encoder.clearCount(); lastEncoderCount = 0; }
 
     if (encoderChange != 0) { interactionDetected = true; } // Mark interaction on encoder change
+#ifdef BOARD_V3
+    if (encoderChange != 0) { Serial.printf("Encoder %+ld (count %lld)\n", encoderChange, (long long)currentCount); }
+#endif
 
     // --- Debug: Print encoderChange ---
     // if (encoderChange != 0) { Serial.printf("Encoder Change: %ld\n", encoderChange); }
@@ -753,19 +934,60 @@ void loop() {
     if (Serial.available() > 0) {
         interactionDetected = true; // Mark interaction on any serial input
         char incomingChar = Serial.read();
-        // Consume potential preceding carriage return if Enter sends \r\n
-        if (incomingChar == '\r' && Serial.peek() == '\n') {
-            Serial.read(); // Consume the \n
-            incomingChar = '\n'; // Treat \r\n sequence as just \n (Enter)
+        // Treat \r\n, or a lone \r, as Enter
+        if (incomingChar == '\r') {
+            if (Serial.peek() == '\n') Serial.read(); // Consume the \n
+            incomingChar = '\n';
         }
 
-        if (currentState == MENU) {
+        // Commands that work in any state
+        bool handledGlobal = true;
+        if (incomingChar == 'm' || incomingChar == 'M' || incomingChar == '?') {
+            printMenu();
+#ifdef BOARD_V3
+        } else if (incomingChar == 'r' || incomingChar == 'R') {
+            printV3Report();
+        } else if (incomingChar == 'w' || incomingChar == 'W') {
+            v3LedWalk(LED2_PIN, LED3_PIN, LED4_PIN);
+            ledcAttachPin(LED2_PIN, ledcChannel2);
+            ledcAttachPin(LED3_PIN, ledcChannel3);
+            ledcAttachPin(LED4_PIN, ledcChannel4);
+        } else if (incomingChar == 'L') {
+            uint32_t capMa = v3RailOnGuarded();
+            if (capMa) {
+                FastLED.setMaxPowerInVoltsAndMilliamps(5, capMa);
+                Serial.printf("FastLED power cap %u mA. In 0 FastLED Test, turn the knob (or + / -) to start the pattern.\n",
+                              (unsigned)capMa);
+            }
+        } else if (incomingChar == 'o' || incomingChar == 'O') {
+            v3RailOff("asked ('o')");
+#endif
+        } else if (incomingChar == 's') {
+            screenMirror = !screenMirror;
+            Serial.printf("Screen mirror %s\n", screenMirror ? "on (@SCR lines)" : "off");
+            screenMirrorPoll(true);
+        } else {
+            handledGlobal = false;
+        }
+
+        if (handledGlobal) {
+            // done
+        } else if (currentState == MENU) {
             if (isdigit(incomingChar)) {
-                int selected = incomingChar - '0'; // Convert char to int
+                // Two digits typed within 1.5 s make one number (v3 has more than 10 entries)
+                static unsigned long lastDigitTime = 0;
+                static int lastDigitValue = -1;
+                int digit = incomingChar - '0';
+                int selected = digit;
+                if (lastDigitValue >= 0 && millis() - lastDigitTime < 1500 && lastDigitValue * 10 + digit < numModes) {
+                    selected = lastDigitValue * 10 + digit;
+                }
+                lastDigitTime = millis();
+                lastDigitValue = selected;
                 if (selected >= 0 && selected < numModes) {
                     menuSelection = selected; // Update selection visually (optional)
                     // Don't simulate press here, just update selection
-                    Serial.print("Selected menu item via Serial: "); Serial.println(menuSelection);
+                    Serial.printf("Selected menu item via Serial: %d (%s)\n", menuSelection, modeNames[menuSelection]);
                     stateChanged = true; // Force display update
                     delay(50); // Allow serial buffer to clear slightly
                 } else {
@@ -792,12 +1014,22 @@ void loop() {
             } else if (incomingChar == '\n') { // Enter key in ACTION
                  Serial.println("Simulating Enter Press (Back) via Serial");
                  rotButtonPressedEvent = true; // Simulate press to go back
+            } else if (currentMode == LED_COUNT_SELECT && isdigit(incomingChar)) {
+                // Typed count: digits within 3 s of each other make one number; Enter saves it
+                static unsigned long lastCountDigit = 0;
+                static long typedCount = 0;
+                if (millis() - lastCountDigit > 3000) typedCount = 0;
+                lastCountDigit = millis();
+                typedCount = typedCount * 10 + (incomingChar - '0');
+                if (typedCount > MAX_LEDS) typedCount = incomingChar - '0';
+                numLedsProposed = constrain((int)typedCount, 1, MAX_LEDS);
+                Serial.print("Proposed LED count: "); Serial.println(numLedsProposed);
+                stateChanged = true;
             } else {
                 // Optional: Handle other chars in action mode if needed
             }
         }
-        // Consume any remaining characters in the buffer for this loop cycle
-        while(Serial.available() > 0) { Serial.read(); }
+        // Remaining characters (e.g. the Enter after a number) are handled on the next loop pass
     }
 
 
@@ -842,7 +1074,22 @@ void loop() {
             case ESP_INFO:
                 printEspInfo();
                 break;
+#ifdef BOARD_V3
+            case POWER_INPUTS:
+                lastSensorReadTime = millis() - sensorReadInterval; // Force immediate read
+                break;
+            case CONVERTER_REGS:
+                v3PrintConverter();
+                break;
+            case USB_PD_STATUS:
+                v3PrintPd();
+                break;
+#endif
             case FASTLED_TEST:
+#ifdef BOARD_V3
+                Serial.printf("v3: LED rail %s; turn the knob (or + / -) to start the pattern.\n",
+                              v3RailOn ? "ON" : "off (type L to turn it on), so the strip stays dark");
+#endif
             case LED2_MODE:
             case LED3_MODE:
             case LED4_MODE:
@@ -852,7 +1099,7 @@ void loop() {
                 lastSensorReadTime = millis() - sensorReadInterval; // Force immediate read
                 readAndPrintLightSensor(); // Read both, only INA needed for display update here
                 readAndPrintIna219();
-                if (currentMode == INA219_SENSOR && displayAvailable) {
+                if (currentMode == INA219_SENSOR) {
                     updateDisplay(); // Force display update *after* reading
                 }
                 break;
@@ -886,7 +1133,7 @@ void loop() {
         // Handle encoder for menu navigation
         if (encoderChangeSteps != 0) {
             menuSelection = constrain(menuSelection + encoderChangeSteps, 0, numModes - 1);
-            Serial.print("Menu Selection Changed: "); Serial.println(menuSelection);
+            Serial.printf("Menu Selection Changed: %d (%s)\n", menuSelection, modeNames[menuSelection]);
             stateChanged = true; 
         }
     } else if (currentState == ACTION) {
@@ -967,15 +1214,15 @@ void loop() {
                 Serial.println(". Reboot required for change to take effect. **");
                 
                 // --- Display Save Message ---
-                if (displayAvailable) {
+                if (displayAvailable || screenMirror) {
                     u8g2.clearBuffer();
                     u8g2.setFont(u8g2_font_profont22_tf); // Use standard font
                     int line1Y = 14; // Centered vertically-ish
                     int line2Y = line1Y + 16;
                     u8g2.drawStr(u8g2.getDisplayWidth()/2 - u8g2.getStrWidth("Saved!")/2, line1Y, "Saved!");
                     u8g2.drawStr(u8g2.getDisplayWidth()/2 - u8g2.getStrWidth("Reboot!")/2, line2Y, "Reboot!");
-                    u8g2.sendBuffer();
-                    delay(2000); // Show message for 2 seconds
+                    screenFlush();
+                    holdScreen(2000); // Show message for 2 seconds
                 }
                 // --- End Display Save Message ---
                 
@@ -1004,15 +1251,15 @@ void loop() {
                 Serial.println(". Reboot required for change to take effect. **");
                 
                 // --- Display Save Message ---
-                if (displayAvailable) {
+                if (displayAvailable || screenMirror) {
                     u8g2.clearBuffer();
                     u8g2.setFont(u8g2_font_profont22_tf); // Use standard font
                     int line1Y = 14; // Centered vertically-ish
                     int line2Y = line1Y + 16;
                     u8g2.drawStr(u8g2.getDisplayWidth()/2 - u8g2.getStrWidth("Saved!")/2, line1Y, "Saved!");
                     u8g2.drawStr(u8g2.getDisplayWidth()/2 - u8g2.getStrWidth("Reboot!")/2, line2Y, "Reboot!");
-                    u8g2.sendBuffer();
-                    delay(2000); // Show message for 2 seconds
+                    screenFlush();
+                    holdScreen(2000); // Show message for 2 seconds
                 }
                 // --- End Display Save Message ---
                 
@@ -1030,6 +1277,12 @@ void loop() {
         } else if (currentMode == INA219_SENSOR) {
             readAndPrintIna219();
         }
+#ifdef BOARD_V3
+        else if (currentMode == POWER_INPUTS && millis() - lastSensorReadTime >= sensorReadInterval) {
+            v3PrintPower();
+            lastSensorReadTime = millis();
+        }
+#endif
 
     } // End ACTION state processing
 
@@ -1042,13 +1295,22 @@ void loop() {
 
 
     // --- Process Direct Button Actions (Physical Buttons) ---
-    if (inputState.userButtonPressedEvent) {
+    // Uses the local copies: the inputState flags were already cleared above
+    if (userButtonPressedEvent) {
+#ifdef BOARD_V3
+        Serial.println("USER button pressed - toggling LED3 (by USER)");
+#else
         Serial.println("User Button Pressed - Toggling LED 4");
+#endif
         led4State.isOn = !led4State.isOn;
         stateChanged = true; // May need display update if in LED4 mode
     }
-    if (inputState.bootButtonPressedEvent) {
+    if (bootButtonPressedEvent) {
+#ifdef BOARD_V3
+        Serial.println("BOOT button pressed - toggling LED2 (by BOOT)");
+#else
         Serial.println("Boot Button Pressed - Toggling LED 3");
+#endif
         led3State.isOn = !led3State.isOn;
          stateChanged = true; // May need display update if in LED3 mode
     }
@@ -1091,6 +1353,19 @@ void loop() {
     ledcWrite(ledcChannel3, led3State.isOn ? led3State.brightness : 0);
     ledcWrite(ledcChannel4, led4State.isOn ? led4State.brightness : 0);
 
+#ifdef BOARD_V3
+    // Heartbeat at 1 Hz shows the loop runs; the PD LED follows PD_PG (low = PD contract)
+    static unsigned long lastHeartbeat = 0;
+    static bool heartbeatOn = false;
+    if (millis() - lastHeartbeat >= 500) {
+        lastHeartbeat = millis();
+        heartbeatOn = !heartbeatOn;
+        digitalWrite(V3_HB_LED_PIN, heartbeatOn ? HIGH : LOW);
+    }
+    digitalWrite(V3_PD_LED_PIN, digitalRead(V3_PD_PG_PIN) == LOW ? HIGH : LOW);
+    v3RailWatch(); // LED rail checks every 150 ms while it is on
+#endif
+
     // --- 4. Perform Continuous Mode Actions (Sensors/Info) ---
     if (currentState == ACTION) {
         switch (currentMode) {
@@ -1118,6 +1393,8 @@ void loop() {
         // Update display in menu mode immediately if encoder moved
         updateDisplay();
     }
+
+    screenMirrorPoll(); // A frame held back by the 80 ms limit goes out here
 
     // Small delay to prevent loop spinning too fast if no other delays are hit
     // delay(1); // Add small delay if needed, but FastLED delay might be sufficient
